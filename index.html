@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dhsayhoho 게임</title>
+<style>
+  :root { --paper: #F6F2EA; --ink: #2C2C2A; --ink-2: #6B6A64; --accent: #534AB7; --card: #FBF9F4; --line: #DDD6C6; }
+  @media (prefers-color-scheme: dark) { :root { --paper: #1E1E1C; --ink: #F1EEE6; --ink-2: #AAA79E; --accent: #AFA9EC; --card: #2A2A27; --line: #3A3A36; } }
+  body { margin: 0; background: var(--paper); color: var(--ink); font-family: -apple-system, "Apple SD Gothic Neo", "Noto Sans KR", "Malgun Gothic", sans-serif; line-height: 1.6; }
+  main { max-width: 640px; margin: 0 auto; padding: 40px 16px 56px; }
+  h1 { font-size: 26px; margin: 0 0 4px; }
+  .sub { color: var(--ink-2); margin: 0 0 32px; }
+  .game { display: flex; gap: 16px; align-items: center; background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 16px; }
+  .game svg { flex: none; width: 64px; height: 50px; }
+  .game h2 { font-size: 18px; margin: 0; }
+  .game p { margin: 2px 0 8px; color: var(--ink-2); font-size: 14px; }
+  .game a { color: var(--accent); font-size: 14px; margin-right: 12px; }
+  footer { margin-top: 40px; color: var(--ink-2); font-size: 13px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>dhsayhoho 게임</h1>
+  <p class="sub">짧게 즐기는 모바일 두뇌 게임을 만듭니다.</p>
+
+  <div class="game">
+    <svg viewBox="0 0 90 70" aria-hidden="true">
+      <polygon points="45,5 45,65 5,45 15,15" fill="#7F77DD"/>
+      <polygon points="45,5 45,65 85,45 75,15" fill="#AFA9EC"/>
+      <line x1="45" y1="0" x2="45" y2="70" stroke="#534AB7" stroke-dasharray="3 3"/>
+    </svg>
+    <div>
+      <h2>미러 퍼즐</h2>
+      <p>두 조각을 맞붙여 대칭 모양을 만드는 두뇌 퍼즐</p>
+      <a href="/minigames/mirror-puzzle/">웹에서 해 보기</a>
+      <a href="/minigames/mirror-puzzle/privacy.html">개인정보처리방침</a>
+    </div>
+  </div>
+
+  <footer>문의는 Google Play 스토어의 앱 정보에 있는 개발자 이메일로 보내 주세요.</footer>
+</main>
+</body>
+</html>
