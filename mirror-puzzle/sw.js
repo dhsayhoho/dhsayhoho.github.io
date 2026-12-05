@@ -1,42 +1,12 @@
-// 오프라인 캐시. 빌드할 때 VERSION 과 FILES 가 채워진다 (scripts/build-web.js).
-// 새 버전을 올리면 이 파일 내용이 바뀌어 브라우저가 새 캐시를 받고, 다음에 열 때부터 새 버전이 나온다.
-const VERSION = 'mirror-55ed5b1-mxa0xvgv';
-const FILES = [
-  "./",
-  "icons/apple-touch-icon.png",
-  "icons/favicon-32.png",
-  "icons/icon-192.png",
-  "icons/icon-512.png",
-  "icons/maskable-512.png",
-  "manifest.webmanifest",
-  "pwa.js",
-  "src/ads.js",
-  "src/game.js",
-  "src/puzzle.js",
-  "src/sound.js",
-  "src/style.css"
-];
-
-self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(VERSION).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
-});
-
+// 예전 주소(/mirror-puzzle/)의 오프라인 캐시를 없애고 새 주소(/decalco/)로 보낸다.
+// 예전에 설치한 사람의 브라우저가 이 파일을 새로 받으면 실행된다.
+self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (e) => {
-  e.waitUntil(
-    caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k.startsWith('mirror-') && k !== VERSION).map((k) => caches.delete(k))))
-      .then(() => self.clients.claim())
-  );
-});
-
-self.addEventListener('fetch', (e) => {
-  const req = e.request;
-  if (req.method !== 'GET' || new URL(req.url).origin !== self.location.origin) return;
-  e.respondWith(
-    caches.open(VERSION).then(async (c) => {
-      // 페이지 이동은 늘 게임 화면(index.html)으로
-      const hit = await c.match(req.mode === 'navigate' ? './' : req, { ignoreSearch: true });
-      return hit || fetch(req);
-    })
-  );
+  e.waitUntil((async () => {
+    const keys = await caches.keys();
+    await Promise.all(keys.filter((k) => k.startsWith('mirror-')).map((k) => caches.delete(k)));
+    await self.registration.unregister();
+    const clients = await self.clients.matchAll({ type: 'window' });
+    clients.forEach((c) => c.navigate('/decalco/'));
+  })());
 });
