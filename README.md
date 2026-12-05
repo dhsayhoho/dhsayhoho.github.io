@@ -4,6 +4,8 @@
 
 - `app-ads.txt` AdMob 인증 파일. 반드시 이 사이트 최상위에 있어야 한다. 게시자 ID가 바뀌면 이 파일과 minigames 저장소의 `app-ads.txt`를 같이 고친다.
 - `index.html` 게임 목록. Play Console의 "웹사이트"에 이 주소를 적는다.
+- `<게임>/` 게임별 웹 버전 (광고 없음, PWA). **직접 고치지 않는다.** minigames 저장소의 게임 폴더에서 `npm run publish:web`으로 만들어 복사한다.
+  - 미러 퍼즐: https://dhsayhoho.github.io/mirror-puzzle/
 - `<게임>/privacy.html` 게임별 개인정보처리방침. Play Console의 "개인정보처리방침"에 이 주소를 적는다.
   - 미러 퍼즐: https://dhsayhoho.github.io/mirror-puzzle/privacy.html
   - 원본은 여기 하나뿐이다. 앱에 광고·권한 등이 바뀌면 이 파일을 고친다.

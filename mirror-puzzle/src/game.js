@@ -1,0 +1,903 @@
+// 화면, 조작, 진행. 퍼즐 판정은 puzzle.js(window.Puzzle)가 한다.
+(function () {
+  'use strict';
+  const P = window.Puzzle;
+  const NS = 'http://www.w3.org/2000/svg';
+  const COLORS = ['#7F77DD', '#5DCAA5', '#F0997B', '#E7A93B'];
+  const SAME_COLOR = '#7F77DD';
+  const SNAP_DIST = 1.6;   // 칸 단위. 이 거리 안이면 자석처럼 붙는다
+  const MAX_HINTS = 9;
+
+  const $ = (id) => document.getElementById(id);
+  const sfx = (name, arg, delay) => { if (window.Sound) window.Sound.play(name, arg, delay); };
+  const stage = $('stage');
+
+  const store = {
+    get(k, d) { try { const v = localStorage.getItem('mirror.' + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
+    set(k, v) { try { localStorage.setItem('mirror.' + k, JSON.stringify(v)); } catch (e) { /* 저장 불가 환경 */ } },
+  };
+
+  // 플레이한 단계의 완성 모양 값을 기억해 두면, 앱을 다시 켰을 때 앞 단계들을 다시 계산하지 않아 바로 열린다.
+  // 문제 만드는 방식을 바꾸면 이름(shapes.v2)의 숫자를 올린다. 지금 묶음(20단계)과 바로 앞 묶음만 남긴다.
+  const SHAPES = 'shapes.v2';
+  P.setKeyStore({
+    get: (lv) => store.get(SHAPES, {})[lv],
+    set: (lv, k) => {
+      const m = store.get(SHAPES, {}), keep = P.blockStart(lv) - 20;
+      m[lv] = k;
+      for (const x in m) if (+x < keep) delete m[x];
+      store.set(SHAPES, m);
+    },
+  });
+
+  let st = null;   // 현재 단계 상태
+  let L = null;    // 화면 배치
+
+  // ---------- 도형 그리기 ----------
+  function outlinePath(cells) {
+    const edges = new Map();
+    const add = (x1, y1, x2, y2) => {
+      const rev = x2 + ',' + y2 + '>' + x1 + ',' + y1;
+      if (edges.has(rev)) edges.delete(rev);
+      else edges.set(x1 + ',' + y1 + '>' + x2 + ',' + y2, [x1, y1, x2, y2]);
+    };
+    for (const [x, y] of cells) {
+      add(x, y, x + 1, y); add(x + 1, y, x + 1, y + 1);
+      add(x + 1, y + 1, x, y + 1); add(x, y + 1, x, y);
+    }
+    const from = new Map();
+    for (const e of edges.values()) {
+      const k = e[0] + ',' + e[1];
+      if (!from.has(k)) from.set(k, []);
+      from.get(k).push(e);
+    }
+    let d = '';
+    const used = new Set();
+    for (const start of edges.values()) {
+      if (used.has(start)) continue;
+      const pts = [];
+      let e = start;
+      while (e && !used.has(e)) {
+        used.add(e);
+        pts.push([e[0], e[1]]);
+        e = (from.get(e[2] + ',' + e[3]) || []).find((n) => !used.has(n));
+      }
+      // 같은 방향으로 이어지는 점은 빼서 모서리를 깔끔하게
+      const simple = pts.filter((p, i) => {
+        const a = pts[(i - 1 + pts.length) % pts.length], b = pts[(i + 1) % pts.length];
+        return (p[0] - a[0]) * (b[1] - p[1]) - (p[1] - a[1]) * (b[0] - p[0]) !== 0;
+      });
+      d += 'M' + simple.map((p) => p.join(' ')).join('L') + 'Z';
+    }
+    return d;
+  }
+
+  const el = (tag, attrs, parent) => {
+    const n = document.createElementNS(NS, tag);
+    for (const k in attrs) n.setAttribute(k, attrs[k]);
+    if (parent) parent.appendChild(n);
+    return n;
+  };
+
+  // ---------- 화면 전환 ----------
+  function show(id) {
+    document.querySelectorAll('.screen').forEach((s) => s.classList.toggle('active', s.id === id));
+  }
+
+  function levelName(level) {
+    if (level > 100) return '무한 ' + (level - 100);
+    return Math.ceil(level / 20) + '-' + (((level - 1) % 20) + 1);
+  }
+
+  function renderTitle() {
+    const lv = store.get('level', 1);
+    $('btn-start').textContent = lv > 1 ? '이어서 하기' : '시작하기';
+    $('continue-label').textContent = lv > 1 ? levelName(lv) + ' 단계부터' : '';
+    const box = $('chapters');
+    box.innerHTML = '';
+    // 주소 끝에 ?unlock 을 붙이면 시험용으로 모든 챕터가 열린다
+    const unlockAll = /[?&]unlock\b/.test(location.search);
+    ['1 입문', '2 회전', '3 뒤집기', '4 대각선', '5 마스터', '무한'].forEach((name, i) => {
+      const b = document.createElement('button');
+      const open = unlockAll || lv >= i * 20 + 1;
+      b.textContent = open ? name : '🔒 ' + name;
+      b.disabled = !open;
+      b.onclick = () => startLevel(i * 20 + 1);
+      box.appendChild(b);
+    });
+    show('title');
+  }
+
+  // ---------- 단계 시작 ----------
+  function startLevel(level, attempt, opts) {
+    attempt = attempt || 0;
+    opts = opts || {};
+    // 같은 단계는 늘 같은 문제, 같은 챕터 안에서는 완성 모양이 겹치지 않는다 (puzzle.js)
+    let res = null;
+    try { res = P.puzzleFor(level, attempt); } catch (e) { res = null; }
+    if (!res) { toast('문제를 만들지 못했어요. 다시 시도해 주세요'); return; }
+    const puzzle = res.puzzle;
+    attempt = res.attempt;
+    const cfg = puzzle.cfg;
+    stopTimer();
+    st = {
+      level, attempt, cfg, puzzle,
+      pieces: puzzle.pieces.map((p, i) => ({
+        id: p.id, answer: p.answer, cells: p.cells, start: p.cells, slot: i,
+        color: cfg.sameColor ? SAME_COLOR : COLORS[i], loc: 'tray', x: 0, y: 0, gone: false,
+      })),
+      selected: null, wrong: 0, hintUsed: false, done: false,
+      startedAt: Date.now(), timeLeft: cfg.time, paused: false,
+      tutorial: level === 1 && (opts.tutorial || !store.get('tutorial', false)),
+    };
+    $('level-label').textContent = levelName(level) + (cfg.boss ? ' 보스' : '');
+    $('btn-rotate').disabled = !cfg.rotate;
+    $('btn-flip').disabled = !cfg.flip;
+    updateHint();
+    $('overlay').classList.remove('show');
+    show('game');
+    layout();
+    buildStage();
+    const begin = () => {
+      st.paused = false;
+      st.startedAt = Date.now();
+      startTimer();
+      coachUpdate();
+      const me = st;
+      if (cfg.boss) setTimeout(() => { if (st === me) toast('보스 문제! 힌트를 쓸 수 없어요', 2200); }, 300);
+    };
+    const intro = introFor(level, st.tutorial);
+    if (intro) {
+      st.paused = true;
+      stopTimer();
+      $('timer').textContent = '';
+      showIntro(intro, begin);
+    } else {
+      begin();
+    }
+  }
+
+  // 챕터 첫 단계에서 한 번만 보여 주는 새 기술 안내
+  function introFor(level, tutorial) {
+    if (tutorial) return 'basics';
+    if (level === 1 || (level - 1) % 20 !== 0 || level > 101) return null;
+    const key = level > 100 ? 6 : Math.ceil(level / 20);
+    return store.get('intros', []).includes(key) ? null : key;
+  }
+
+  // ---------- 배치 ----------
+  function layout() {
+    const r = stage.getBoundingClientRect();
+    const W = r.width, H = r.height;
+    const trayH = Math.round(Math.min(150, Math.max(104, H * 0.26)));
+    const board = { x: 10, y: 4, w: W - 20, h: H - trayH - 14 };
+    const n = st.cfg.n;
+    const S = Math.floor(Math.min(board.w / (n * 2 + 1.5), board.h / (n * 2 + 0.5), 42));
+    // 아래 칸: 조각 수만큼만, 4칸일 때와 같은 크기로 가운데 정렬
+    const gap = 6, slotW = (W - 20 - gap * 3) / 4, slotH = trayH - 12;
+    const count = st.pieces.length, left = (W - (count * slotW + (count - 1) * gap)) / 2;
+    const slots = st.pieces.map((_, i) => ({ x: left + i * (slotW + gap), y: H - trayH + 2, w: slotW, h: slotH }));
+    L = { W, H, board, S, slots, trayTop: H - trayH - 4 };
+    stage.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  }
+
+  function buildStage() {
+    stage.innerHTML = '';
+    const { board, slots } = L;
+    const bg = el('g', {}, stage);
+    el('rect', { class: 'board-bg', x: board.x, y: board.y, width: board.w, height: board.h, rx: 16 }, bg);
+    L.label = el('text', { class: 'board-label', x: board.x + board.w / 2, y: board.y + board.h / 2 }, bg);
+    L.label.textContent = '여기로 두 조각을 끌어와 붙이세요';
+    for (const s of slots) el('rect', { class: 'slot', x: s.x, y: s.y, width: s.w, height: s.h, rx: 12 }, bg);
+    L.axisLayer = el('g', {}, stage);
+    L.pieceLayer = el('g', {}, stage);
+    for (const p of st.pieces) {
+      p.wrap = el('g', { class: 'piece-wrap' }, L.pieceLayer); // 흔들기 모션용 (픽셀 단위)
+      p.g = el('g', { class: 'piece' }, p.wrap);
+      p.inner = el('g', { class: 'piece-inner' }, p.g);
+      p.path = el('path', { fill: p.color }, p.inner);
+      p.g._piece = p;
+      drawPiece(p);
+      setVis(p, targetFor(p));
+    }
+    updateLabel();
+  }
+
+  function drawPiece(p) { p.path.setAttribute('d', outlinePath(p.cells)); }
+
+  function targetFor(p) {
+    const { board, S, slots } = L;
+    if (p.loc === 'board') return { tx: board.x + p.x * S, ty: board.y + p.y * S, sc: S };
+    const s = slots[p.slot], sz = P.size(p.cells);
+    const sc = Math.min(S * 0.75, (s.w - 16) / sz.w, (s.h - 16) / sz.h);
+    return { tx: s.x + (s.w - sz.w * sc) / 2, ty: s.y + (s.h - sz.h * sc) / 2, sc };
+  }
+
+  function setVis(p, v) {
+    p.vis = v;
+    p.g.setAttribute('transform', `translate(${v.tx} ${v.ty}) scale(${v.sc})`);
+  }
+
+  function animateTo(p, target, dur) {
+    dur = dur || 180;
+    const from = Object.assign({}, p.vis), t0 = performance.now();
+    cancelAnimationFrame(p.anim);
+    const step = (now) => {
+      const k = Math.min(1, (now - t0) / dur), e = 1 - Math.pow(1 - k, 3);
+      setVis(p, { tx: from.tx + (target.tx - from.tx) * e, ty: from.ty + (target.ty - from.ty) * e, sc: from.sc + (target.sc - from.sc) * e });
+      if (k < 1) p.anim = requestAnimationFrame(step);
+    };
+    p.anim = requestAnimationFrame(step);
+  }
+
+  const boardPieces = (except) => st.pieces.filter((p) => p.loc === 'board' && !p.gone && p !== except);
+
+  function updateLabel() {
+    L.label.style.display = boardPieces().length ? 'none' : '';
+  }
+
+  // ---------- 자석처럼 붙이기 ----------
+  function snap(p, maxDist) {
+    const other = boardPieces(p)[0];
+    if (!other) return false;
+    const ox = p.x - other.x, oy = p.y - other.y;
+    let best = null;
+    for (let iy = Math.floor(oy) - 3; iy <= Math.ceil(oy) + 3; iy++) {
+      for (let ix = Math.floor(ox) - 3; ix <= Math.ceil(ox) + 3; ix++) {
+        const r = P.combine(other.cells, p.cells, ix, iy);
+        if (r.overlap || !r.touching) continue;
+        const d = Math.hypot(ix - ox, iy - oy);
+        if (!best || d < best.d) best = { ix, iy, d };
+      }
+    }
+    if (!best || best.d > maxDist) return false;
+    p.x = other.x + best.ix;
+    p.y = other.y + best.iy;
+    return true;
+  }
+
+  // 판 밖으로 나간 조각을 안으로 (붙은 조각은 같이 옮겨서 맞닿은 상태 유지)
+  function keepInside(p, attached) {
+    const group = attached ? boardPieces() : [p];
+    const cols = L.board.w / L.S, rows = L.board.h / L.S;
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const q of group) {
+      const sz = P.size(q.cells);
+      x0 = Math.min(x0, q.x); y0 = Math.min(y0, q.y);
+      x1 = Math.max(x1, q.x + sz.w); y1 = Math.max(y1, q.y + sz.h);
+    }
+    let dx = 0, dy = 0;
+    if (x0 < 0) dx = -x0; else if (x1 > cols) dx = cols - x1;
+    if (y0 < 0) dy = -y0; else if (y1 > rows) dy = rows - y1;
+    if (!dx && !dy) return;
+    for (const q of group) { q.x += dx; q.y += dy; if (q !== p) animateTo(q, targetFor(q)); }
+  }
+
+  function placeOnBoard(p, settleDist, quiet) {
+    keepInside(p, false);
+    const snapped = snap(p, settleDist);
+    if (snapped) sfx('snap'); else if (!quiet) sfx('drop');
+    if (snapped) keepInside(p, true);
+    animateTo(p, targetFor(p), snapped ? 140 : 120);
+    if (snapped) {
+      setTimeout(() => {
+        p.path.classList.remove('snap-pop'); void p.path.getBBox(); p.path.classList.add('snap-pop');
+      }, 130);
+      if (navigator.vibrate) { try { navigator.vibrate(12); } catch (e) { /* 무시 */ } }
+    }
+  }
+
+  function toTray(p) {
+    p.loc = 'tray';
+    sfx('drop');
+    animateTo(p, targetFor(p), 220);
+  }
+
+  // ---------- 선택, 회전, 뒤집기 ----------
+  function select(p) {
+    st.selected = p;
+    for (const q of st.pieces) q.g.classList.toggle('selected', q === p);
+  }
+
+  function transformPiece(p, kind) {
+    if (!p || st.done || p.gone) return;
+    if (kind === 'rotate' && !st.cfg.rotate) return toast('회전은 챕터 2부터 쓸 수 있어요');
+    if (kind === 'flip' && !st.cfg.flip) return toast('뒤집기는 챕터 3부터 쓸 수 있어요');
+    const before = P.size(p.cells);
+    p.cells = kind === 'rotate' ? P.rotate(p.cells) : P.flip(p.cells);
+    const after = P.size(p.cells);
+    if (p.loc === 'board') {
+      p.x += (before.w - after.w) / 2;
+      p.y += (before.h - after.h) / 2;
+    }
+    drawPiece(p);
+    setVis(p, targetFor(p));
+    sfx(kind);
+    // 바뀐 모양에서 시작해 원래 자세로 돌아오는 짧은 모션
+    p.inner.style.transition = 'none';
+    p.inner.style.transform = kind === 'rotate' ? 'rotate(-90deg)' : 'scaleX(-1)';
+    void p.inner.getBoundingClientRect();
+    p.inner.style.transition = '';
+    p.inner.style.transform = '';
+    if (p.loc === 'board') {
+      const me = st;
+      setTimeout(() => {
+        // 그 사이 끌고 있거나, 판에서 내려갔거나, 단계가 바뀌었으면 건드리지 않는다
+        if (st !== me || st.done || p.gone || p.loc !== 'board' || (drag && drag.p === p)) return;
+        placeOnBoard(p, 2.5, true);
+        coachUpdate();
+      }, 160);
+    }
+  }
+
+  // ---------- 터치 / 마우스 ----------
+  let drag = null, lastTap = { p: null, t: 0 };
+
+  function svgPoint(e) {
+    const r = stage.getBoundingClientRect();
+    return { x: e.clientX - r.left, y: e.clientY - r.top };
+  }
+
+  stage.addEventListener('pointerdown', (e) => {
+    if (!st || st.done) return;
+    const g = e.target.closest('.piece');
+    if (!g) { select(null); return; }
+    const p = g._piece;
+    const pt = svgPoint(e);
+    stage.setPointerCapture(e.pointerId);
+    drag = {
+      p, id: e.pointerId, sx: pt.x, sy: pt.y, moved: false, t: Date.now(),
+      lx: (pt.x - p.vis.tx) / p.vis.sc, ly: (pt.y - p.vis.ty) / p.vis.sc,
+    };
+  });
+
+  stage.addEventListener('pointermove', (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const pt = svgPoint(e);
+    if (!drag.moved && Math.hypot(pt.x - drag.sx, pt.y - drag.sy) < 6) return;
+    const p = drag.p;
+    if (!drag.moved) {
+      drag.moved = true;
+      lastTap = { p: null, t: 0 };
+      cancelAnimationFrame(p.anim);
+      L.pieceLayer.appendChild(p.wrap);
+      p.g.classList.add('dragging');
+      select(p);
+      sfx('pick');
+    }
+    const sc = L.S;
+    setVis(p, { tx: pt.x - drag.lx * sc, ty: pt.y - drag.ly * sc, sc });
+  });
+
+  function endDrag(e) {
+    if (!drag || e.pointerId !== drag.id) return;
+    const d = drag;
+    drag = null;
+    const p = d.p;
+    p.g.classList.remove('dragging');
+    if (d.moved) {
+      const pt = svgPoint(e);
+      if (pt.y < L.trayTop) {
+        if (p.loc !== 'board' && boardPieces(p).length >= 2) {
+          toast('조립판에는 두 조각만 올릴 수 있어요');
+          toTray(p);
+        } else {
+          p.loc = 'board';
+          p.x = (p.vis.tx - L.board.x) / L.S;
+          p.y = (p.vis.ty - L.board.y) / L.S;
+          placeOnBoard(p, SNAP_DIST);
+        }
+      } else {
+        toTray(p);
+      }
+      updateLabel();
+      coachUpdate();
+      return;
+    }
+    // 짧게 톡 누른 것만 탭으로 친다. 누르고 있다가 뗀 건 아무 일도 안 일어남
+    const now = Date.now();
+    if (now - d.t > 250) { lastTap = { p: null, t: 0 }; return; }
+    if (lastTap.p === p && now - lastTap.t < 300) {
+      lastTap = { p: null, t: 0 };
+      transformPiece(p, 'rotate');
+    } else {
+      lastTap = { p, t: now };
+      select(st.selected === p ? null : p);
+      if (st.selected) sfx('select');
+    }
+  }
+  stage.addEventListener('pointerup', endDrag);
+  stage.addEventListener('pointercancel', endDrag);
+
+  // ---------- 판정 ----------
+  function check() {
+    if (!st || st.done) return;
+    const on = boardPieces();
+    if (on.length < 2) return toast('조각 두 개를 조립판에 올려 주세요');
+    const [a, b] = on;
+    const ix = b.x - a.x, iy = b.y - a.y;
+    if (Math.abs(ix - Math.round(ix)) > 0.01 || Math.abs(iy - Math.round(iy)) > 0.01) {
+      return toast('두 조각을 맞닿게 붙여 주세요');
+    }
+    const r = P.combine(a.cells, b.cells, Math.round(ix), Math.round(iy));
+    if (r.overlap) return toast('조각이 겹쳐 있어요');
+    if (!r.touching) return toast('두 조각을 맞닿게 붙여 주세요');
+    const axes = P.symmetryAxes(r.cells);
+    if (!axes.length) {
+      st.wrong++;
+      for (const p of on) {
+        p.wrap.classList.remove('shake'); void p.wrap.getBoundingClientRect(); p.wrap.classList.add('shake');
+      }
+      if (navigator.vibrate) { try { navigator.vibrate([20, 40, 20]); } catch (e) { /* 무시 */ } }
+      sfx('wrong');
+      return toast('대칭이 아니에요');
+    }
+    win(a, b, r.cells, axes[0]);
+  }
+
+  function axisEnds(cells, axis) {
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const [x, y] of cells) { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x + 1); y1 = Math.max(y1, y + 1); }
+    const m = 0.7, cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+    return {
+      v: [cx, y0 - m, cx, y1 + m],
+      h: [x0 - m, cy, x1 + m, cy],
+      d: [x0 - m, y0 - m, x1 + m, y1 + m],
+      a: [x1 + m, y0 - m, x0 - m, y1 + m],
+    }[axis];
+  }
+
+  function win(a, b, cells, axis) {
+    st.done = true;
+    stopTimer();
+    select(null);
+    if (st.tutorial) store.set('tutorial', true);
+    coachUpdate();
+    const elapsed = (Date.now() - st.startedAt) / 1000;
+    st.win = { a, b, cells, axis };
+    applyWin(true);
+    sfx('win');
+    if (navigator.vibrate) { try { navigator.vibrate(30); } catch (e) { /* 무시 */ } }
+
+    // 제한 시간이 있으면 시간 안에 깨는 건 기본이라, 절반 안에 깨야 시간 별을 준다
+    const target = st.cfg.time ? st.cfg.time / 2 : 60;
+    const stars = [st.wrong === 0, elapsed <= target, !st.hintUsed];
+    const count = stars.filter(Boolean).length;
+    const best = store.get('stars', {});
+    best[st.level] = Math.max(best[st.level] || 0, count);
+    store.set('stars', best);
+    store.set('level', Math.max(store.get('level', 1), st.level + 1));
+    // 별 3개 보상 힌트는 힌트를 쓸 수 있는 챕터 2부터 준다 (챕터 1은 가짜 조각이 없어 힌트가 필요 없음)
+    if (count === 3 && st.cfg.chapter >= 2) store.set('hints', Math.min(MAX_HINTS, hints() + 1));
+
+    const notes = [st.wrong === 0 ? '첫 시도' : '오답 ' + st.wrong + '번',
+      Math.round(elapsed) + '초', st.hintUsed ? '힌트 사용' : '힌트 없음'];
+    setTimeout(() => showResult({ cells, axis, color: a.color, title: '대칭 완성', stars, detail: notes.join(' · '), next: true }), 1100);
+  }
+
+  // 완성 모습(두 조각 같은 색, 나머지 숨김, 대칭축)을 그린다. 화면 크기가 바뀌어 다시 그릴 때도 쓴다
+  function applyWin(animate) {
+    const { a, b, cells, axis } = st.win;
+    for (const p of [a, b]) p.path.setAttribute('fill', a.color);
+    for (const p of st.pieces) if (p !== a && p !== b) p.g.classList.add('gone');
+    const [x1, y1, x2, y2] = axisEnds(cells, axis);
+    const S = L.S, ox = L.board.x + a.x * S, oy = L.board.y + a.y * S;
+    const line = el('line', { class: 'axis-line', x1: ox + x1 * S, y1: oy + y1 * S, x2: ox + x2 * S, y2: oy + y2 * S }, L.axisLayer);
+    L.pieceLayer.parentNode.appendChild(L.axisLayer);
+    if (!animate) return;
+    line.setAttribute('x2', ox + x1 * S);
+    line.setAttribute('y2', oy + y1 * S);
+    const t0 = performance.now();
+    const grow = (now) => {
+      const k = Math.min(1, (now - t0) / 500);
+      line.setAttribute('x2', ox + (x1 + (x2 - x1) * k) * S);
+      line.setAttribute('y2', oy + (y1 + (y2 - y1) * k) * S);
+      if (k < 1 && line.isConnected) requestAnimationFrame(grow);
+    };
+    requestAnimationFrame(grow);
+  }
+
+  function showResult(o) {
+    const svg = $('result-shape');
+    svg.innerHTML = '';
+    if (o.cells) {
+      const sz = P.size(P.normalize(o.cells));
+      const n = P.normalize(o.cells);
+      const pad = 0.9, side = Math.max(sz.w, sz.h) + pad * 2;
+      svg.setAttribute('viewBox', `${(sz.w - side) / 2} ${(sz.h - side) / 2} ${side} ${side}`);
+      el('path', { d: outlinePath(n), fill: o.color }, svg);
+      const [x1, y1, x2, y2] = axisEnds(n, o.axis);
+      el('line', { x1, y1, x2, y2, stroke: '#EF9F27', 'stroke-width': side / 50, 'stroke-dasharray': `${side / 25} ${side / 35}`, 'stroke-linecap': 'round' }, svg);
+    }
+    $('result-title').textContent = o.title;
+    const starBox = $('stars');
+    starBox.innerHTML = '';
+    (o.stars || []).forEach((on, i) => {
+      const s = document.createElement('span');
+      s.textContent = '★';
+      if (on) { s.className = 'on'; sfx('star', i, 0.15 + i * 0.18 + 0.2); }
+      s.style.animationDelay = (0.15 + i * 0.18) + 's';
+      starBox.appendChild(s);
+    });
+    starBox.style.display = o.stars ? '' : 'none';
+    $('result-detail').textContent = o.detail;
+    $('btn-next').textContent = o.next ? '다음 단계' : '다시 도전';
+    $('btn-next').onclick = () => (o.next ? startLevel(st.level + 1) : startLevel(st.level, st.attempt));
+    $('overlay').classList.add('show');
+  }
+
+  // ---------- 시간 ----------
+  let timerId = null;
+  function startTimer(resume) {
+    const bar = document.querySelector('.timebar');
+    bar.classList.toggle('on', !!st.cfg.time);
+    if (!resume) {
+      $('timebar-fill').style.transition = 'none';
+      $('timebar-fill').style.width = '100%';
+      $('timebar-fill').classList.remove('low');
+      $('timer').classList.remove('low');
+    }
+    stopTimer();
+    const tick = () => {
+      const elapsed = Math.floor((Date.now() - st.startedAt) / 1000);
+      if (st.cfg.time) {
+        const limit = st.cfg.time;
+        const left = Math.max(0, limit - elapsed);
+        $('timer').textContent = '⏱ ' + fmt(left);
+        $('timer').classList.toggle('low', left <= 10);
+        $('timebar-fill').style.transition = '';
+        $('timebar-fill').style.width = (left / limit * 100) + '%';
+        $('timebar-fill').classList.toggle('low', left <= 10);
+        if (left > 0 && left <= 10 && left !== tick.last) { tick.last = left; sfx('tick'); }
+        if (left <= 0) timeUp();
+      } else {
+        $('timer').textContent = fmt(elapsed);
+      }
+    };
+    tick();
+    timerId = setInterval(tick, 1000);
+  }
+  function stopTimer() { clearInterval(timerId); timerId = null; }
+  // 광고나 안내 카드가 떠 있는 동안 시계를 멈췄다가, 그 시간만큼 빼고 다시 간다
+  function pauseClock() {
+    if (!st || st.clockPausedAt) return;
+    st.clockPausedAt = Date.now();
+    stopTimer();
+  }
+  function resumeClock() {
+    if (!st || !st.clockPausedAt) return;
+    st.startedAt += Date.now() - st.clockPausedAt;
+    st.clockPausedAt = 0;
+    if (!st.done) startTimer(true);
+  }
+  const fmt = (s) => Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+
+  function timeUp() {
+    if (st.done) return;
+    st.done = true;
+    stopTimer();
+    sfx('timeup');
+    showResult({ title: '시간 초과', detail: '같은 문제로 다시 도전해요', next: false });
+  }
+
+  // 보상형 광고를 보고, 끝까지 보면 onReward 실행. 보는 동안 시계는 멈춘다
+  function watchAd(onReward) {
+    if (!window.Ads) return toast('광고를 쓸 수 없어요');
+    const me = st;
+    const wasRunning = st && !st.done;
+    if (wasRunning) pauseClock();
+    window.Ads.showRewarded().then((earned) => {
+      if (st === me && wasRunning) resumeClock();
+      if (earned) { sfx('hint'); onReward(); }
+      else if (earned === null) toast('광고를 불러오지 못했어요. 잠시 뒤 다시 해 주세요', 2200);
+      else toast('광고를 끝까지 보면 받을 수 있어요', 2000);
+    });
+  }
+
+  // ---------- 힌트 ----------
+  const hints = () => store.get('hints', 2); // 처음엔 2개
+  const noWrongPieces = () => st && st.pieces.every((p) => p.answer); // 입문 챕터: 가짜 조각이 없음
+  const adsAvailable = () => !!(window.Ads && window.Ads.available());
+  function updateHint() {
+    $('hint-count').textContent = hints() > 0 ? hints() : (adsAvailable() ? '+' : '0');
+    $('btn-hint').disabled = !!(st && (st.cfg.boss || noWrongPieces()));
+  }
+  function useHint() {
+    if (!st || st.done) return;
+    if (st.cfg.boss) return toast('보스 문제는 힌트를 쓸 수 없어요');
+    if (noWrongPieces()) return toast('이 단계는 힌트가 필요 없어요');
+    const wrong = st.pieces.filter((p) => !p.answer && !p.gone);
+    if (!wrong.length) return toast('남은 오답 조각이 없어요');
+    if (hints() <= 0) return adsAvailable() ? offerAdHint() : toast('힌트가 없어요. 별 3개로 깨면 하나씩 생겨요', 2200);
+    const p = wrong[0];
+    p.gone = true;
+    p.g.classList.add('gone');
+    if (st.selected === p) select(null);
+    st.hintUsed = true;
+    store.set('hints', hints() - 1);
+    updateHint();
+    updateLabel();
+    coachUpdate();
+    sfx('hint');
+    toast('오답 조각 하나를 치웠어요');
+  }
+
+  // 힌트가 없을 때: 광고 보고 힌트 받기 카드
+  function offerAdHint() {
+    pauseClock();
+    $('adoffer').classList.add('show');
+  }
+  function closeAdOffer() {
+    $('adoffer').classList.remove('show');
+    resumeClock();
+  }
+  $('btn-ad-cancel').onclick = closeAdOffer;
+  $('btn-ad-hint').onclick = () => {
+    $('adoffer').classList.remove('show');
+    resumeClock();
+    watchAd(() => {
+      store.set('hints', Math.min(MAX_HINTS, hints() + 1));
+      updateHint();
+      useHint();
+    });
+  };
+
+  // ---------- 기타 ----------
+  let toastTimer = null;
+  function toast(msg, ms) {
+    const t = $('toast');
+    t.textContent = msg;
+    t.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.classList.remove('show'), ms || 1500);
+  }
+
+  function resetPieces() {
+    if (!st || st.done) return;
+    for (const p of st.pieces) {
+      if (p.gone) continue;
+      p.cells = p.start;
+      p.loc = 'tray';
+      drawPiece(p);
+      animateTo(p, targetFor(p), 220);
+    }
+    select(null);
+    updateLabel();
+    coachUpdate();
+  }
+
+  // ---------- 튜토리얼 (1-1 따라하기) ----------
+  const coach = $('coach');
+  let coachState = null, coachRaf = 0;
+
+  const pieceCenter = (p) => {
+    const sz = P.size(p.cells);
+    return { x: p.vis.tx + sz.w * p.vis.sc / 2, y: p.vis.ty + sz.h * p.vis.sc / 2 };
+  };
+  const boardPoint = (x, y, cells) => {
+    const sz = P.size(cells);
+    return { x: L.board.x + (x + sz.w / 2) * L.S, y: L.board.y + (y + sz.h / 2) * L.S };
+  };
+  const slotCenter = (p) => { const s = L.slots[p.slot]; return { x: s.x + s.w / 2, y: s.y + s.h / 2 }; };
+
+  // p를 other 옆 어디에 붙이면 대칭이 되는지 (조립판 칸 좌표). 판 안쪽 자리를 고른다
+  function answerSpot(p, other) {
+    const sa = P.size(other.cells), sb = P.size(p.cells);
+    const cols = L.board.w / L.S, rows = L.board.h / L.S;
+    let best = null;
+    for (let dy = -sb.h; dy <= sa.h; dy++) {
+      for (let dx = -sb.w; dx <= sa.w; dx++) {
+        const r = P.combine(other.cells, p.cells, dx, dy);
+        if (r.overlap || !r.touching || !P.symmetryAxes(r.cells).length) continue;
+        const x = other.x + dx, y = other.y + dy;
+        const out = (x < 0 || y < 0 || x + sb.w > cols || y + sb.h > rows) ? 100 : 0;
+        const score = out + Math.abs(dy) + Math.abs(dx) * 0.1;
+        if (!best || score < best.score) best = { x, y, score };
+      }
+    }
+    return best;
+  }
+
+  function coachUpdate() {
+    $('btn-check').classList.remove('pulse');
+    if (!st || !st.tutorial || st.done || st.paused || !$('game').classList.contains('active')) return coachSet(null);
+    const on = boardPieces();
+    const ans = st.pieces.filter((p) => p.answer);
+    if (on.length === 0) {
+      const p = ans[0];
+      return coachSet('아래 조각 하나를 위쪽 판으로 끌어와요',
+        () => pieceCenter(p), () => ({ x: L.board.x + L.board.w / 2, y: L.board.y + L.board.h * 0.4 }));
+    }
+    const stray = on.find((p) => !p.answer);
+    if (stray) {
+      return coachSet('짝이 아닌 조각이에요. 아래 칸으로 돌려보내요',
+        () => pieceCenter(stray), () => slotCenter(stray));
+    }
+    if (on.length === 1) {
+      const b = on[0], p = ans.find((q) => q !== b);
+      const spot = answerSpot(p, b);
+      return coachSet('짝이 되는 조각을 옆에 붙여요. 자석처럼 붙어요',
+        () => pieceCenter(p), () => (spot ? boardPoint(spot.x, spot.y, p.cells) : pieceCenter(b)));
+    }
+    const [a, b] = on;
+    const ix = b.x - a.x, iy = b.y - a.y;
+    const whole = Math.abs(ix - Math.round(ix)) < 0.01 && Math.abs(iy - Math.round(iy)) < 0.01;
+    const r = whole ? P.combine(a.cells, b.cells, Math.round(ix), Math.round(iy)) : null;
+    if (r && !r.overlap && r.touching && P.symmetryAxes(r.cells).length) {
+      $('btn-check').classList.add('pulse');
+      return coachSet('접으면 딱 겹치는 모양이 됐어요! 정답을 눌러요');
+    }
+    const spot = answerSpot(b, a);
+    return coachSet(r && r.touching ? '붙은 자리를 바꿔 봐요. 똑같아지는 자리가 있어요' : '두 조각을 맞닿게 붙여요',
+      () => pieceCenter(b), () => (spot ? boardPoint(spot.x, spot.y, b.cells) : pieceCenter(a)));
+  }
+
+  function coachSet(text, from, to) {
+    coach.textContent = text || '';
+    coach.classList.toggle('show', !!text);
+    if (text) coach.style.top = (L.trayTop - 10) + 'px';
+    coachState = text && from && to ? { from, to, t0: performance.now() } : null;
+    if (coachState && !coachRaf) coachRaf = requestAnimationFrame(coachFrame);
+    if (!coachState && L && L.hand) L.hand.style.opacity = 0;
+  }
+
+  // 손가락이 조각에서 목적지까지 끌고 가는 시범을 되풀이
+  function coachFrame(now) {
+    coachRaf = 0;
+    if (!coachState) return;
+    if (!L.hand || !L.hand.isConnected) {
+      L.hand = el('g', { class: 'coach-hand' }, stage);
+      el('circle', { r: 20, class: 'ring' }, L.hand);
+      el('circle', { r: 8, class: 'dot' }, L.hand);
+    }
+    if (stage.lastChild !== L.hand) stage.appendChild(L.hand);
+    const k = ((now - coachState.t0) % 2400) / 2400;
+    const a = coachState.from(), b = coachState.to();
+    let t = 1, op = 0;
+    if (k < 0.15) { t = 0; op = k / 0.15; }
+    else if (k < 0.7) { const u = (k - 0.15) / 0.55; t = u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2; op = 1; }
+    else if (k < 0.85) { op = 1 - (k - 0.7) / 0.15; }
+    if (drag && drag.moved) op = 0;
+    L.hand.setAttribute('transform', `translate(${a.x + (b.x - a.x) * t} ${a.y + (b.y - a.y) * t})`);
+    L.hand.style.opacity = op;
+    coachRaf = requestAnimationFrame(coachFrame);
+  }
+
+  // ---------- 새 기술 안내 카드 ----------
+  const INTROS = {
+    basics: { tag: '게임 방법', title: '두 조각으로 대칭 만들기', art: 'basics',
+      text: '두 조각을 맞닿게 붙여요. 접었을 때 딱 겹치는 모양(대칭)이 되면 정답이에요.' },
+    2: { tag: '챕터 2 · 새 기술', title: '회전', art: 'rotate',
+      text: '이제 가짜 조각이 하나 섞여요. 조각을 눌러 고르고 회전 버튼을 눌러요. 두 번 톡톡 눌러도 돌아가요. 가로로 접는 대칭도 나와요.' },
+    3: { tag: '챕터 3 · 새 기술', title: '뒤집기', art: 'flip',
+      text: '가짜 조각이 둘로 늘어요. 조각을 눌러 고르고 뒤집기 버튼을 누르면 왼쪽과 오른쪽이 바뀌어요.' },
+    4: { tag: '챕터 4 · 새 규칙', title: '대각선 대칭', art: 'diag',
+      text: '비스듬하게 접는 대칭도 정답이에요. 이제 조각 색이 모두 같아서 모양만 보고 골라야 해요.' },
+    5: { tag: '챕터 5 · 새 규칙', title: '제한 시간', art: 'time',
+      text: '시간 안에 맞혀야 해요. 시간이 다 되면 같은 문제로 다시 도전해요.' },
+    6: { tag: '무한 모드', title: '끝없는 도전', art: 'infinite',
+      text: '지금까지 나온 규칙이 모두 섞여 나와요. 갈수록 조각이 커져요.' },
+  };
+
+  function introArt(kind) {
+    const svg = $('intro-art');
+    svg.innerHTML = '';
+    const shape = (cells, fill, cls, parent, dx, dy) => {
+      const g = el('g', { class: cls || '' }, parent || svg);
+      el('path', { d: outlinePath(cells.map(([x, y]) => [x + (dx || 0), y + (dy || 0)])), fill }, g);
+      return g;
+    };
+    const axis = (x1, y1, x2, y2) => {
+      const g = el('g', { class: 'ia-axis' }, svg);
+      el('line', { class: 'ia-axis-line', x1, y1, x2, y2 }, g);
+    };
+    if (kind === 'basics') {
+      shape([[1, 0], [0, 1], [1, 1], [1, 2], [0, 2]], COLORS[0]);
+      shape([[2, 0], [3, 1], [2, 1], [2, 2], [3, 2]], COLORS[1], 'ia-move');
+      axis(2, -0.6, 2, 3.6);
+    } else if (kind === 'rotate') {
+      shape([[0, 0], [0, 1], [0, 2], [1, 2]], COLORS[1], 'ia-rot', null, 1.5, 0);
+    } else if (kind === 'flip') {
+      shape([[0, 0], [1, 0], [0, 1], [0, 2]], COLORS[2], 'ia-flip', null, 1.5, 0);
+    } else if (kind === 'diag') {
+      shape([[0, 0], [0, 1], [1, 1], [0, 2], [1, 2], [2, 2]], SAME_COLOR, null, null, 0.5, 0);
+      axis(4, -0.5, -0.5, 4);
+    } else if (kind === 'time') {
+      const t = el('text', { x: 2, y: 0.9, 'font-size': 1.8 }, svg);
+      t.textContent = '⏱';
+      el('rect', { x: 0, y: 2.6, width: 4, height: 0.4, rx: 0.2, fill: '#EDE7DB' }, svg);
+      el('rect', { x: 0, y: 2.6, width: 4, height: 0.4, rx: 0.2, fill: '#C0392B', class: 'ia-bar' }, svg);
+    } else {
+      const t = el('text', { x: 2, y: 1.5, 'font-size': 3, fill: COLORS[0] }, svg);
+      t.textContent = '∞';
+    }
+  }
+
+  function showIntro(key, onClose) {
+    const info = INTROS[key];
+    $('intro-tag').textContent = info.tag;
+    $('intro-title').textContent = info.title;
+    $('intro-text').textContent = info.text;
+    introArt(info.art);
+    $('btn-intro-ok').onclick = () => {
+      $('intro').classList.remove('show');
+      if (typeof key === 'number') {
+        const seen = store.get('intros', []);
+        if (!seen.includes(key)) { seen.push(key); store.set('intros', seen); }
+      }
+      onClose();
+    };
+    $('intro').classList.add('show');
+  }
+
+  function renderSound() {
+    const on = !window.Sound || window.Sound.isEnabled();
+    $('btn-sound').textContent = on ? '🔊 소리 켜짐' : '🔇 소리 꺼짐';
+    $('btn-sound').setAttribute('aria-pressed', String(on));
+  }
+  $('btn-sound').onclick = () => {
+    if (!window.Sound) return;
+    window.Sound.setEnabled(!window.Sound.isEnabled());
+    renderSound();
+    sfx('select');
+  };
+  renderSound();
+
+  // 유럽 등에서 광고 동의를 다시 고를 수 있는 버튼 (필요한 지역에서만 보인다)
+  const renderPrivacy = () => { $('btn-privacy').hidden = !(window.Ads && window.Ads.privacyOptionsRequired()); };
+  document.addEventListener('ads-privacy', renderPrivacy);
+  $('btn-privacy').onclick = () => window.Ads && window.Ads.showPrivacyOptions();
+  renderPrivacy();
+
+  $('btn-start').onclick = () => startLevel(store.get('level', 1));
+  $('btn-home').onclick = () => { stopTimer(); renderTitle(); coachUpdate(); };
+  $('btn-howto').onclick = () => startLevel(1, 0, { tutorial: true });
+  $('btn-rotate').onclick = () => (st.selected ? transformPiece(st.selected, 'rotate') : toast('먼저 조각을 눌러 선택하세요'));
+  $('btn-flip').onclick = () => (st.selected ? transformPiece(st.selected, 'flip') : toast('먼저 조각을 눌러 선택하세요'));
+  $('btn-reset').onclick = resetPieces;
+  $('btn-check').onclick = check;
+  $('btn-hint').onclick = useHint;
+
+  window.addEventListener('resize', () => {
+    if (!st || !$('game').classList.contains('active')) return;
+    layout();
+    // 판이 작아졌으면 판 위 조각을 안쪽으로 (맞닿은 두 조각은 같이 옮기고, 그래도 넘치면 하나씩)
+    const on = boardPieces();
+    if (on.length) {
+      keepInside(on[0], true);
+      for (const q of on) keepInside(q, false);
+    }
+    const sel = st.selected;
+    buildStage();
+    if (sel) select(sel);
+    for (const p of st.pieces) if (p.gone) p.g.classList.add('gone');
+    if (st.win) applyWin(false);
+    coachUpdate();
+  });
+
+  // 앱을 내렸다 돌아오면 그동안 흐른 시간은 빼 준다 (제한 시간이 백그라운드에서 줄지 않게)
+  let hiddenAt = 0;
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { hiddenAt = Date.now(); return; }
+    if (hiddenAt && st && !st.done && !st.paused && !st.clockPausedAt) st.startedAt += Date.now() - hiddenAt;
+    hiddenAt = 0;
+  });
+
+  // 안드로이드 뒤로가기 버튼 (앱으로 포장했을 때만)
+  const AppPlugin = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.App;
+  if (AppPlugin) {
+    AppPlugin.addListener('backButton', () => {
+      if ($('intro').classList.contains('show')) return $('btn-intro-ok').click();
+      if ($('adoffer').classList.contains('show')) return closeAdOffer();
+      if (document.querySelector('.fake-ad')) return;
+      if ($('overlay').classList.contains('show')) {
+        $('overlay').classList.remove('show');
+        return $('btn-home').click();
+      }
+      if ($('game').classList.contains('active')) return $('btn-home').click();
+      AppPlugin.exitApp();
+    });
+  }
+
+  renderTitle();
+})();
