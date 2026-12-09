@@ -1,6 +1,6 @@
 // 오프라인 캐시. 빌드할 때 VERSION 과 FILES 가 채워진다 (scripts/build-web.js).
 // 새 버전을 올리면 이 파일 내용이 바뀌어 브라우저가 새 캐시를 받고, 다음에 열 때부터 새 버전이 나온다.
-const VERSION = 'decalco-03dfaaf-mxfk48gj';
+const VERSION = 'decalco-cf417da-mxfkhfkp';
 const FILES = [
   "./",
   "icons/apple-touch-icon.png",
